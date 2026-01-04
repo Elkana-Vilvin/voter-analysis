@@ -1,6 +1,5 @@
 from models import reasons
 from utils.names import normalize
-from difflib import SequenceMatcher
 
 INVALID_VALUES = {"", "NAN", "NONE"}
 
@@ -11,29 +10,26 @@ def _add_reason(df, idx, reason):
         df.at[idx, "suspect_reasons"].append(reason)
 
 
-def _similar(a, b, threshold=0.85):
-    """
-    Fuzzy match for husband names (OCR-safe)
-    Used ONLY inside house
-    """
-    if not a or not b:
-        return False
-    return SequenceMatcher(None, a, b).ratio() >= threshold
-
-
 def apply_family_rules(df):
     """
-    FAMILY RULES — HOUSE-CENTRIC, SAFE & AUDITABLE
+    FAMILY RULES — PERSON-CENTRIC & SAFE
 
-    Includes:
-    - SAME_NAME_IN_SAME_HOUSE
-    - ORPHAN_ONLY_PERSON_IN_HOME
-    - ADOPTED_NO_RELATIVE (symmetric)
-    - TWO_WIVES_SAME_HUSBAND (NEW, SAFE)
+    RULES IMPLEMENTED:
+    0. NAME_MISSING → flag only NAME_MISSING, exclude from family checks
+    1. STREET_NAME_UNAVAILABLE
+    2. SAME_NAME_IN_SAME_HOUSE
+    3. ORPHAN_ONLY_PERSON_IN_HOME
+    4. TWO_WIVES_SAME_HUSBAND (exact match)
+    5. ADOPTED_NO_RELATIVE (PER PERSON, NOT HOUSE-WIDE)
+
+    IMPORTANT:
+    - Adoption is evaluated PER PERSON
+    - NAME_MISSING persons are excluded from relation checks
+    - Other persons are still evaluated normally
     """
 
     # --------------------------------------------------
-    # NORMALIZE NAMES
+    # NORMALIZE NAME FIELDS
     # --------------------------------------------------
     df["_name_norm"] = df["name"].apply(normalize)
     df["_father_norm"] = df["father_name"].apply(normalize)
@@ -41,13 +37,25 @@ def apply_family_rules(df):
     df["_husband_norm"] = df["husband_name"].apply(normalize)
 
     # --------------------------------------------------
-    # STREET → HOUSE
+    # STEP 0: NAME_MISSING (PERSON LEVEL)
+    # --------------------------------------------------
+    name_missing_indices = set()
+
+    for idx, name in df["_name_norm"].items():
+        if name in INVALID_VALUES:
+            _add_reason(df, idx, reasons.NAME_MISSING)
+            name_missing_indices.add(idx)
+
+    # --------------------------------------------------
+    # STEP 1: STREET → HOUSE
     # --------------------------------------------------
     for street, street_grp in df.groupby("street_norm"):
 
+        # STREET missing
         if street in INVALID_VALUES:
             for idx in street_grp.index:
-                _add_reason(df, idx, reasons.STREET_NAME_UNAVAILABLE)
+                if idx not in name_missing_indices:
+                    _add_reason(df, idx, reasons.STREET_NAME_UNAVAILABLE)
             continue
 
         for house_no, house_grp in street_grp.groupby("house_no_norm"):
@@ -55,124 +63,111 @@ def apply_family_rules(df):
             if house_no in INVALID_VALUES:
                 continue
 
-            indices = list(house_grp.index)
+            # ⛔ Exclude NAME_MISSING from family logic
+            valid_grp = house_grp[
+                ~house_grp.index.isin(name_missing_indices)
+            ]
+
+            indices = list(valid_grp.index)
             house_size = len(indices)
+
+            # --------------------------------------------------
+            # No valid persons left
+            # --------------------------------------------------
+            if house_size == 0:
+                continue
 
             # --------------------------------------------------
             # SINGLE PERSON → ORPHAN
             # --------------------------------------------------
             if house_size == 1:
                 _add_reason(
-                    df, indices[0], reasons.ORPHAN_ONLY_PERSON_IN_HOME
+                    df,
+                    indices[0],
+                    reasons.ORPHAN_ONLY_PERSON_IN_HOME
                 )
                 continue
 
             # --------------------------------------------------
             # SAME_NAME_IN_SAME_HOUSE
             # --------------------------------------------------
-            for name, g in house_grp.groupby("_name_norm"):
+            for name, g in valid_grp.groupby("_name_norm"):
                 if name and len(g) > 1:
                     for idx in g.index:
                         _add_reason(
-                            df, idx, reasons.SAME_NAME_IN_SAME_HOUSE
+                            df,
+                            idx,
+                            reasons.SAME_NAME_IN_SAME_HOUSE
                         )
 
             # --------------------------------------------------
-            # 🔥 TWO_WIVES_SAME_HUSBAND (SAFE & ISOLATED)
+            # TWO_WIVES_SAME_HUSBAND (EXACT MATCH ONLY)
             # --------------------------------------------------
-            wives = house_grp[
-                (house_grp["gender"].astype(str).str.upper() == "F") &
-                (~house_grp["_husband_norm"].isin(INVALID_VALUES))
+            wives = valid_grp[
+                (valid_grp["gender"].astype(str).str.upper() == "F") &
+                (~valid_grp["_husband_norm"].isin(INVALID_VALUES))
             ]
 
-            wife_indices = wives.index.tolist()
             husband_map = {}
 
-            for idx in wife_indices:
+            for idx in wives.index:
                 h = df.at[idx, "_husband_norm"]
-                husband_map.setdefault(idx, h)
+                husband_map.setdefault(h, []).append(idx)
 
-            flagged = set()
-
-            for i in range(len(wife_indices)):
-                for j in range(i + 1, len(wife_indices)):
-                    idx1 = wife_indices[i]
-                    idx2 = wife_indices[j]
-
-                    h1 = husband_map[idx1]
-                    h2 = husband_map[idx2]
-
-                    if _similar(h1, h2):
-                        flagged.add(idx1)
-                        flagged.add(idx2)
-
-            for idx in flagged:
-                _add_reason(
-                    df, idx, reasons.TWO_WIVES_SAME_HUSBAND
-                )
+            for h, idxs in husband_map.items():
+                if len(idxs) > 1:
+                    for idx in idxs:
+                        _add_reason(
+                            df,
+                            idx,
+                            reasons.TWO_WIVES_SAME_HUSBAND
+                        )
 
             # --------------------------------------------------
-            # FAMILY LINK CHECK (ADOPTED / VALID)
+            # FAMILY RELATION CHECK (PER PERSON)
             # --------------------------------------------------
-            names = set(house_grp["_name_norm"])
-            fathers = set(house_grp["_father_norm"])
-            husbands = set(house_grp["_husband_norm"])
+            names = set(valid_grp["_name_norm"])
+            fathers = list(valid_grp["_father_norm"])
+            husbands = set(valid_grp["_husband_norm"])
 
-            linked = set()
+            has_relation = {}
 
             for idx in indices:
                 row = df.loc[idx]
-
-                relations = {
-                    row["_father_norm"],
-                    row["_mother_norm"],
-                    row["_husband_norm"],
-                }
-                relations.discard("")
-
                 valid = False
 
-                # Relation matches name
-                if relations & names:
+                # Father → child
+                if row["_father_norm"] and row["_father_norm"] in names:
+                    valid = True
+
+                # Mother → child
+                if row["_mother_norm"] and row["_mother_norm"] in names:
+                    valid = True
+
+                # Wife → husband
+                if row["_husband_norm"] and row["_husband_norm"] in names:
+                    valid = True
+
+                # Widow case (father name == husband)
+                if row["_father_norm"] and row["_father_norm"] in husbands:
                     valid = True
 
                 # Siblings (same father)
                 if (
                     row["_father_norm"]
-                    and list(house_grp["_father_norm"]).count(
-                        row["_father_norm"]
-                    ) > 1
+                    and fathers.count(row["_father_norm"]) > 1
                 ):
                     valid = True
 
-                # Wife → husband matches father
-                if (
-                    row["_husband_norm"]
-                    and row["_husband_norm"] in fathers
-                ):
-                    valid = True
-
-                # Man → name appears as husband
-                if (
-                    row["_name_norm"]
-                    and row["_name_norm"] in husbands
-                ):
-                    valid = True
-
-                if valid:
-                    linked.add(idx)
+                has_relation[idx] = valid
 
             # --------------------------------------------------
-            # FINAL DECISION — SYMMETRIC
+            # ✅ FINAL: ADOPTED_NO_RELATIVE (PERSON LEVEL)
             # --------------------------------------------------
-            if not linked:
-                for idx in indices:
+            for idx, is_related in has_relation.items():
+                if not is_related:
                     _add_reason(
-                        df, idx, reasons.ADOPTED_NO_RELATIVE
+                        df,
+                        idx,
+                        reasons.ADOPTED_NO_RELATIVE
                     )
-            else:
-                for idx in indices:
-                    if idx not in linked:
-                        _add_reason(
-                            df, idx, reasons.ADOPTED_NO_RELATIVE
-                        )
