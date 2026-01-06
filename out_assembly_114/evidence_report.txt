@@ -1,0 +1,74 @@
+EVIDENCE-BACKED SUSPECT REPORT
+============================================================
+Total voters: 642
+Total suspects: 6
+
+Reason: INVALID_EPIC_ID
+Total flagged: 6
+----------------------------------------------------
+EPIC: OYU4
+Serial No: 17
+Name: சுபைதா
+House: 1
+Reasons:
+ - INVALID_EPIC_ID
+
+Explanation:
+  Rule triggered based on deterministic business logic
+  Conclusion: INVALID_EPIC_ID triggered
+----------------------------------------------------
+EPIC: YWU22Y5
+Serial No: 60
+Name: யோகாநாத்‌
+House: 3/77
+Reasons:
+ - INVALID_EPIC_ID
+
+Explanation:
+  Rule triggered based on deterministic business logic
+  Conclusion: INVALID_EPIC_ID triggered
+----------------------------------------------------
+EPIC: CUT00UT
+Serial No: 212
+Name: ரவிபிரபாகரன்‌
+House: 26
+Reasons:
+ - INVALID_EPIC_ID
+
+Explanation:
+  Rule triggered based on deterministic business logic
+  Conclusion: INVALID_EPIC_ID triggered
+----------------------------------------------------
+EPIC: U3O904
+Serial No: 265
+Name: ராமசாமி
+House: 36
+Reasons:
+ - INVALID_EPIC_ID
+
+Explanation:
+  Rule triggered based on deterministic business logic
+  Conclusion: INVALID_EPIC_ID triggered
+----------------------------------------------------
+EPIC: 333070
+Serial No: 415
+Name: மனோஜ்குமார்‌
+House: 136
+Reasons:
+ - INVALID_EPIC_ID
+
+Explanation:
+  Rule triggered based on deterministic business logic
+  Conclusion: INVALID_EPIC_ID triggered
+----------------------------------------------------
+EPIC: O9I205
+Serial No: 513
+Name: சுரேஷ்குமார்‌
+House: 28
+Reasons:
+ - INVALID_EPIC_ID
+
+Explanation:
+  Rule triggered based on deterministic business logic
+  Conclusion: INVALID_EPIC_ID triggered
+----------------------------------------------------

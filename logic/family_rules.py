@@ -1,173 +1,160 @@
 from models import reasons
 from utils.names import normalize
+from rapidfuzz import fuzz
 
 INVALID_VALUES = {"", "NAN", "NONE"}
 
 
+# --------------------------------------------------
+# HELPERS
+# --------------------------------------------------
+
 def _add_reason(df, idx, reason):
-    """Add reason safely (no duplicates)"""
     if reason not in df.at[idx, "suspect_reasons"]:
         df.at[idx, "suspect_reasons"].append(reason)
 
 
+def _first(text):
+    if not text:
+        return ""
+    return text.split()[0]
+
+
+def _last(text):
+    if not text:
+        return ""
+    return text.split()[-1]
+
+
+def _valid(x):
+    return x and x not in INVALID_VALUES
+
+
+def _fuzzy(a, b, th=88):
+    if not _valid(a) or not _valid(b):
+        return False
+    if a == b:
+        return True
+    if len(a) < 3 or len(b) < 3:
+        return False
+    return fuzz.ratio(a, b) >= th
+
+
+# --------------------------------------------------
+# MAIN LOGIC
+# --------------------------------------------------
+
 def apply_family_rules(df):
-    """
-    FAMILY RULES — PERSON-CENTRIC & SAFE
 
-    RULES IMPLEMENTED:
-    0. NAME_MISSING → flag only NAME_MISSING, exclude from family checks
-    1. STREET_NAME_UNAVAILABLE
-    2. SAME_NAME_IN_SAME_HOUSE
-    3. ORPHAN_ONLY_PERSON_IN_HOME
-    4. TWO_WIVES_SAME_HUSBAND (exact match)
-    5. ADOPTED_NO_RELATIVE (PER PERSON, NOT HOUSE-WIDE)
+    # Normalize
+    df["_name"] = df["name"].apply(normalize)
+    df["_father"] = df["father_name"].apply(normalize)
+    df["_mother"] = df["mother_name"].apply(normalize)
+    df["_husband"] = df["husband_name"].apply(normalize)
 
-    IMPORTANT:
-    - Adoption is evaluated PER PERSON
-    - NAME_MISSING persons are excluded from relation checks
-    - Other persons are still evaluated normally
-    """
+    df["_name_f"] = df["_name"].apply(_first)
+    df["_father_l"] = df["_father"].apply(_last)
+    df["_mother_l"] = df["_mother"].apply(_last)
+    df["_husband_l"] = df["_husband"].apply(_last)
 
     # --------------------------------------------------
-    # NORMALIZE NAME FIELDS
+    # NAME_MISSING
     # --------------------------------------------------
-    df["_name_norm"] = df["name"].apply(normalize)
-    df["_father_norm"] = df["father_name"].apply(normalize)
-    df["_mother_norm"] = df["mother_name"].apply(normalize)
-    df["_husband_norm"] = df["husband_name"].apply(normalize)
-
-    # --------------------------------------------------
-    # STEP 0: NAME_MISSING (PERSON LEVEL)
-    # --------------------------------------------------
-    name_missing_indices = set()
-
-    for idx, name in df["_name_norm"].items():
-        if name in INVALID_VALUES:
+    name_missing = set()
+    for idx, v in df["_name"].items():
+        if not _valid(v):
             _add_reason(df, idx, reasons.NAME_MISSING)
-            name_missing_indices.add(idx)
+            name_missing.add(idx)
 
     # --------------------------------------------------
-    # STEP 1: STREET → HOUSE
+    # STREET → HOUSE
     # --------------------------------------------------
-    for street, street_grp in df.groupby("street_norm"):
+    for street, sgrp in df.groupby("street_norm"):
 
-        # STREET missing
-        if street in INVALID_VALUES:
-            for idx in street_grp.index:
-                if idx not in name_missing_indices:
+        if not _valid(street):
+            for idx in sgrp.index:
+                if idx not in name_missing:
                     _add_reason(df, idx, reasons.STREET_NAME_UNAVAILABLE)
             continue
 
-        for house_no, house_grp in street_grp.groupby("house_no_norm"):
+        for house, hgrp in sgrp.groupby("house_no_norm"):
 
-            if house_no in INVALID_VALUES:
+            if not _valid(house):
                 continue
 
-            # ⛔ Exclude NAME_MISSING from family logic
-            valid_grp = house_grp[
-                ~house_grp.index.isin(name_missing_indices)
+            grp = hgrp[~hgrp.index.isin(name_missing)]
+            if len(grp) == 0:
+                continue
+
+            idxs = list(grp.index)
+
+            # ORPHAN
+            if len(idxs) == 1:
+                _add_reason(df, idxs[0], reasons.ORPHAN_ONLY_PERSON_IN_HOME)
+                continue
+
+            # SAME NAME (fuzzy)
+            for i, a in enumerate(idxs):
+                for b in idxs[i + 1:]:
+                    if _fuzzy(grp.at[a, "_name_f"], grp.at[b, "_name_f"]):
+                        _add_reason(df, a, reasons.SAME_NAME_IN_SAME_HOUSE)
+                        _add_reason(df, b, reasons.SAME_NAME_IN_SAME_HOUSE)
+
+            # TWO WIVES SAME HUSBAND
+            wives = grp[
+                (grp["gender"].astype(str).str.upper() == "F") &
+                grp["_husband_l"].apply(_valid)
             ]
 
-            indices = list(valid_grp.index)
-            house_size = len(indices)
-
-            # --------------------------------------------------
-            # No valid persons left
-            # --------------------------------------------------
-            if house_size == 0:
-                continue
-
-            # --------------------------------------------------
-            # SINGLE PERSON → ORPHAN
-            # --------------------------------------------------
-            if house_size == 1:
-                _add_reason(
-                    df,
-                    indices[0],
-                    reasons.ORPHAN_ONLY_PERSON_IN_HOME
-                )
-                continue
-
-            # --------------------------------------------------
-            # SAME_NAME_IN_SAME_HOUSE
-            # --------------------------------------------------
-            for name, g in valid_grp.groupby("_name_norm"):
-                if name and len(g) > 1:
+            for h, g in wives.groupby("_husband_l"):
+                if len(g) > 1:
                     for idx in g.index:
-                        _add_reason(
-                            df,
-                            idx,
-                            reasons.SAME_NAME_IN_SAME_HOUSE
-                        )
+                        _add_reason(df, idx, reasons.TWO_WIVES_SAME_HUSBAND)
 
             # --------------------------------------------------
-            # TWO_WIVES_SAME_HUSBAND (EXACT MATCH ONLY)
+            # ADOPTION (STRICT PER PERSON)
             # --------------------------------------------------
-            wives = valid_grp[
-                (valid_grp["gender"].astype(str).str.upper() == "F") &
-                (~valid_grp["_husband_norm"].isin(INVALID_VALUES))
-            ]
+            safe = set()
 
-            husband_map = {}
+            for x in idxs:
+                x_name = grp.at[x, "_name_f"]
+                x_rels = {
+                    grp.at[x, "_father_l"],
+                    grp.at[x, "_mother_l"],
+                    grp.at[x, "_husband_l"],
+                }
 
-            for idx in wives.index:
-                h = df.at[idx, "_husband_norm"]
-                husband_map.setdefault(h, []).append(idx)
+                x_rels = {r for r in x_rels if _valid(r)}
 
-            for h, idxs in husband_map.items():
-                if len(idxs) > 1:
-                    for idx in idxs:
-                        _add_reason(
-                            df,
-                            idx,
-                            reasons.TWO_WIVES_SAME_HUSBAND
-                        )
+                for y in idxs:
+                    if x == y:
+                        continue
 
-            # --------------------------------------------------
-            # FAMILY RELATION CHECK (PER PERSON)
-            # --------------------------------------------------
-            names = set(valid_grp["_name_norm"])
-            fathers = list(valid_grp["_father_norm"])
-            husbands = set(valid_grp["_husband_norm"])
+                    y_name = grp.at[y, "_name_f"]
+                    y_rels = {
+                        grp.at[y, "_father_l"],
+                        grp.at[y, "_mother_l"],
+                        grp.at[y, "_husband_l"],
+                    }
+                    y_rels = {r for r in y_rels if _valid(r)}
 
-            has_relation = {}
+                    # Rule A
+                    if any(_fuzzy(x_name, r) for r in y_rels):
+                        safe.add(x)
+                        safe.add(y)
 
-            for idx in indices:
-                row = df.loc[idx]
-                valid = False
+                    if any(_fuzzy(r, y_name) for r in x_rels):
+                        safe.add(x)
+                        safe.add(y)
 
-                # Father → child
-                if row["_father_norm"] and row["_father_norm"] in names:
-                    valid = True
+                    # Rule B (siblings / widow)
+                    for r1 in x_rels:
+                        for r2 in y_rels:
+                            if _fuzzy(r1, r2):
+                                safe.add(x)
+                                safe.add(y)
 
-                # Mother → child
-                if row["_mother_norm"] and row["_mother_norm"] in names:
-                    valid = True
-
-                # Wife → husband
-                if row["_husband_norm"] and row["_husband_norm"] in names:
-                    valid = True
-
-                # Widow case (father name == husband)
-                if row["_father_norm"] and row["_father_norm"] in husbands:
-                    valid = True
-
-                # Siblings (same father)
-                if (
-                    row["_father_norm"]
-                    and fathers.count(row["_father_norm"]) > 1
-                ):
-                    valid = True
-
-                has_relation[idx] = valid
-
-            # --------------------------------------------------
-            # ✅ FINAL: ADOPTED_NO_RELATIVE (PERSON LEVEL)
-            # --------------------------------------------------
-            for idx, is_related in has_relation.items():
-                if not is_related:
-                    _add_reason(
-                        df,
-                        idx,
-                        reasons.ADOPTED_NO_RELATIVE
-                    )
+            # FINAL FLAG
+            for idx in idxs:
+                if idx not in safe:
+                    _add_reason(df, idx, reasons.ADOPTED_NO_RELATIVE)
