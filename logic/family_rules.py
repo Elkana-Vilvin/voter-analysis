@@ -14,30 +14,34 @@ def _add_reason(df, idx, reason):
         df.at[idx, "suspect_reasons"].append(reason)
 
 
-def _first(text):
-    if not text:
-        return ""
-    return text.split()[0]
-
-
-def _last(text):
-    if not text:
-        return ""
-    return text.split()[-1]
-
-
 def _valid(x):
     return x and x not in INVALID_VALUES
 
 
-def _fuzzy(a, b, th=88):
-    if not _valid(a) or not _valid(b):
-        return False
-    if a == b:
-        return True
-    if len(a) < 3 or len(b) < 3:
-        return False
-    return fuzz.ratio(a, b) >= th
+def _tokens(text):
+    """
+    Split a normalized name into meaningful tokens
+    Example:
+    'செங்குட்டுவன் ட்டு' -> ['செங்குட்டுவன்', 'ட்டு']
+    'RAVI -' -> ['RAVI']
+    """
+    if not _valid(text):
+        return []
+    return [t for t in text.split() if len(t) >= 2]
+
+
+def _fuzzy_tokens(a_tokens, b_tokens, th=68):
+    """
+    Token ↔ token fuzzy comparison
+    Returns True if ANY token in A matches ANY token in B
+    """
+    for a in a_tokens:
+        for b in b_tokens:
+            if a == b:
+                return True
+            if fuzz.ratio(a, b) >= th:
+                return True
+    return False
 
 
 # --------------------------------------------------
@@ -46,16 +50,19 @@ def _fuzzy(a, b, th=88):
 
 def apply_family_rules(df):
 
-    # Normalize
+    # --------------------------------------------------
+    # NORMALIZE RAW FIELDS
+    # --------------------------------------------------
     df["_name"] = df["name"].apply(normalize)
     df["_father"] = df["father_name"].apply(normalize)
     df["_mother"] = df["mother_name"].apply(normalize)
     df["_husband"] = df["husband_name"].apply(normalize)
 
-    df["_name_f"] = df["_name"].apply(_first)
-    df["_father_l"] = df["_father"].apply(_last)
-    df["_mother_l"] = df["_mother"].apply(_last)
-    df["_husband_l"] = df["_husband"].apply(_last)
+    # TOKENIZE (CRITICAL FIX)
+    df["_name_tokens"] = df["_name"].apply(_tokens)
+    df["_father_tokens"] = df["_father"].apply(_tokens)
+    df["_mother_tokens"] = df["_mother"].apply(_tokens)
+    df["_husband_tokens"] = df["_husband"].apply(_tokens)
 
     # --------------------------------------------------
     # NAME_MISSING
@@ -88,73 +95,81 @@ def apply_family_rules(df):
 
             idxs = list(grp.index)
 
+            # --------------------------------------------------
             # ORPHAN
+            # --------------------------------------------------
             if len(idxs) == 1:
                 _add_reason(df, idxs[0], reasons.ORPHAN_ONLY_PERSON_IN_HOME)
                 continue
 
-            # SAME NAME (fuzzy)
+            # --------------------------------------------------
+            # SAME NAME IN SAME HOUSE (FUZZY TOKEN)
+            # --------------------------------------------------
             for i, a in enumerate(idxs):
                 for b in idxs[i + 1:]:
-                    if _fuzzy(grp.at[a, "_name_f"], grp.at[b, "_name_f"]):
+                    if _fuzzy_tokens(
+                        grp.at[a, "_name_tokens"],
+                        grp.at[b, "_name_tokens"]
+                    ):
                         _add_reason(df, a, reasons.SAME_NAME_IN_SAME_HOUSE)
                         _add_reason(df, b, reasons.SAME_NAME_IN_SAME_HOUSE)
 
-            # TWO WIVES SAME HUSBAND
+            # --------------------------------------------------
+            # TWO WIVES SAME HUSBAND (STRONG)
+            # --------------------------------------------------
             wives = grp[
                 (grp["gender"].astype(str).str.upper() == "F") &
-                grp["_husband_l"].apply(_valid)
+                grp["_husband_tokens"].apply(lambda x: len(x) > 0)
             ]
 
-            for h, g in wives.groupby("_husband_l"):
+            for _, g in wives.groupby(
+                wives["_husband_tokens"].apply(lambda x: " ".join(x))
+            ):
                 if len(g) > 1:
                     for idx in g.index:
                         _add_reason(df, idx, reasons.TWO_WIVES_SAME_HUSBAND)
 
             # --------------------------------------------------
-            # ADOPTION (STRICT PER PERSON)
+            # ADOPTION LOGIC (FINAL, CORRECT)
             # --------------------------------------------------
             safe = set()
 
             for x in idxs:
-                x_name = grp.at[x, "_name_f"]
-                x_rels = {
-                    grp.at[x, "_father_l"],
-                    grp.at[x, "_mother_l"],
-                    grp.at[x, "_husband_l"],
-                }
-
-                x_rels = {r for r in x_rels if _valid(r)}
+                x_name_tokens = grp.at[x, "_name_tokens"]
+                x_rel_tokens = (
+                    grp.at[x, "_father_tokens"] +
+                    grp.at[x, "_mother_tokens"] +
+                    grp.at[x, "_husband_tokens"]
+                )
 
                 for y in idxs:
                     if x == y:
                         continue
 
-                    y_name = grp.at[y, "_name_f"]
-                    y_rels = {
-                        grp.at[y, "_father_l"],
-                        grp.at[y, "_mother_l"],
-                        grp.at[y, "_husband_l"],
-                    }
-                    y_rels = {r for r in y_rels if _valid(r)}
+                    y_name_tokens = grp.at[y, "_name_tokens"]
+                    y_rel_tokens = (
+                        grp.at[y, "_father_tokens"] +
+                        grp.at[y, "_mother_tokens"] +
+                        grp.at[y, "_husband_tokens"]
+                    )
 
-                    # Rule A
-                    if any(_fuzzy(x_name, r) for r in y_rels):
+                    # Rule A: name ↔ relation (bidirectional)
+                    if _fuzzy_tokens(x_name_tokens, y_rel_tokens):
                         safe.add(x)
                         safe.add(y)
 
-                    if any(_fuzzy(r, y_name) for r in x_rels):
+                    if _fuzzy_tokens(x_rel_tokens, y_name_tokens):
                         safe.add(x)
                         safe.add(y)
 
-                    # Rule B (siblings / widow)
-                    for r1 in x_rels:
-                        for r2 in y_rels:
-                            if _fuzzy(r1, r2):
-                                safe.add(x)
-                                safe.add(y)
+                    # Rule B: relation ↔ relation (siblings / widow)
+                    if _fuzzy_tokens(x_rel_tokens, y_rel_tokens):
+                        safe.add(x)
+                        safe.add(y)
 
+            # --------------------------------------------------
             # FINAL FLAG
+            # --------------------------------------------------
             for idx in idxs:
                 if idx not in safe:
                     _add_reason(df, idx, reasons.ADOPTED_NO_RELATIVE)

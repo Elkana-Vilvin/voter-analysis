@@ -58,7 +58,7 @@ def generate_reason_wise_serial_report(df, output_dir):
         if "ADOPTED_NO_RELATIVE" in reasons:
             adopted.append(sno)
 
-        if "BULK_10_PLUS" in reasons:
+        if "BULK_10_PLUS" in reasons: # should be removed 
             bulk_10.append(sno)
 
         if "DUPLICATE_EPIC_ID" in reasons:
